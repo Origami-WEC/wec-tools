@@ -1,0 +1,202 @@
+--- a/cron/scheduler.py	2026-09-24 22:17:58.000000000 +0200
++++ b/cron/scheduler.py	2026-12-04 11:36:48.429385285 +0100
+@@ -633,6 +633,10 @@
+ # in-flight key -> stale-inflight allowance (s), resolved once per run by get_wedged_job_ids.
+ _running_allowance_s: dict = {}
+ _running_futures: dict = {}
++# in-flight key -> time.monotonic() of the last PROGRESS evidence (agent activity while the run
++# executes). A live future only proves the pool thread exists: a wedged thread keeps ``done()``
++# False forever, so silence — not the future's state — is what tells the sweep the run is stuck.
++_running_progress_at: dict = {}
+ 
+ # Installed in ``_running_futures`` at claim time so a sweep landing before ``pool.submit`` returns
+ # never sees ``missing`` and releases a claim about to get its future.
+@@ -785,6 +789,9 @@
+         # can bound. Sentinel is replaced by the real future once ``pool.submit`` returns.
+         _running_since[key] = time.time()
+         _running_futures[key] = _FUTURE_PENDING
++        # Progress clock starts at registration: the sweep must never read "no evidence yet"
++        # as "silent since forever".
++        _running_progress_at[key] = time.monotonic()
+         return True
+ 
+ 
+@@ -803,6 +810,7 @@
+         _running_allowance_s.pop(key, None)
+         _running_futures.pop(key, None)
+         _running_worker_pids.pop(key, None)
++        _running_progress_at.pop(key, None)
+ 
+ 
+ def _inflight_min_allowance_minutes() -> float:
+@@ -985,6 +993,34 @@
+         logger.warning("Could not record forced release for job %s: %s", job_id, e)
+ 
+ 
++def has_live_inflight_claim(job_id: str) -> bool:
++    """True when the ACTIVE profile still holds an in-flight claim for ``job_id``.
++
++    Read by ``cron.executions.recover_interrupted_executions`` to tell a genuinely executing
++    in-process run from a row left behind after ``sweep_stale_inflight`` released the claim (#70).
++    """
++    key = _inflight_key(job_id, _get_hermes_home())
++    with _running_lock:
++        return key in _running_job_ids
++
++
++def _note_inflight_progress(key: tuple) -> None:
++    """Record PROGRESS evidence for ``key`` on the monotonic clock (suspend is not silence).
++
++    Only ever called for a claim that is still registered, so a late caller can't resurrect a
++    key the sweep already released.
++    """
++    with _running_lock:
++        if key in _running_job_ids:
++            _running_progress_at[key] = time.monotonic()
++
++
++def _inflight_silence_seconds(key: tuple) -> float:
++    """Seconds since ``key`` last showed progress; ``inf`` when no evidence was ever recorded."""
++    last = _running_progress_at.get(key)
++    return float("inf") if last is None else time.monotonic() - last
++
++
+ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
+     """Force-release in-flight claims that can no longer be making progress; returns released ids.
+ 
+@@ -1005,6 +1041,15 @@
+     _local_home = hermes_home_key(_get_hermes_home())
+     # Compute intervals OUTSIDE _running_lock so croniter doesn't block try_register/release.
+     _intervals = {jid: _job_interval_minutes(j) for jid, j in by_id.items()}
++    # Same derived bound the ledger recovery uses for wedged live owners; resolved lazily (reads
++    # config) and only when a live future actually outlives its allowance.
++    _wedged_bound: list = []
++
++    def _wedged_stale_after() -> Optional[float]:
++        if not _wedged_bound:
++            from cron.executions import _live_owner_stale_after_seconds as _derived
++            _wedged_bound.append(_derived())
++        return _wedged_bound[0]
+ 
+     with _running_lock:
+         for key in [k for k in _running_job_ids if k[0] == _local_home]:
+@@ -1013,6 +1058,7 @@
+             if started is None:
+                 # Claim predates this guard — adopt it; sweepable one allowance from now.
+                 _running_since[key] = now
++                _running_progress_at[key] = time.monotonic()
+                 continue
+             age = now - started
+             interval_minutes = _intervals.get(job_id)
+@@ -1020,29 +1066,44 @@
+             if interval_minutes:
+                 allowance = max(allowance, 2.0 * interval_minutes * 60.0)
+             fut = _running_futures.get(key)
++            reason: Optional[str] = None
+             if fut is _FUTURE_PENDING:
+                 # Submit path hung before ``pool.submit`` returned — the wedge class; release it.
+                 pass
+             elif fut is not None and not fut.done():
+-                continue  # genuinely still executing
++                # A live future proves only that the pool thread exists, NOT that the run is
++                # progressing: a deadlocked worker keeps ``done()`` False forever, the key never
++                # leaves the set, and every later fire is skipped with "already running" until a
++                # gateway restart (#70). Release it when the claim ALSO outlived the derived
++                # stale bound with no progress stamped in that window, so a long run that keeps
++                # reporting activity is untouched. No derived bound (unlimited inactivity) =
++                # fail closed: never reclaim a live future.
++                if age < allowance:
++                    continue
++                _stale_after = _wedged_stale_after()
++                if _stale_after is None or _inflight_silence_seconds(key) < _stale_after:
++                    continue
++                reason = "no-progress"
+             # Ledger reconciliation: a terminal row belonging to THIS claim proves it stale even
+             # inside its age allowance. Row must be this claim's, else a recurring job's previous
+             # run would double-dispatch a fresh claim.
+             latest = _latest.get(job_id)
+             if (
+-                latest is not None
++                reason is None
++                and latest is not None
+                 and latest.get("status") in _terminal_states
+                 and _row_belongs_to_claim(latest, started)
+             ):
+                 reason = "ledger-terminal"
+-            elif age >= allowance:
++            elif reason is None and age >= allowance:
+                 reason = "age"
+-            else:
++            elif reason is None:
+                 continue
+             _running_job_ids.discard(key)
+             _running_since.pop(key, None)
+             _running_allowance_s.pop(key, None)
+             _running_futures.pop(key, None)
++            _running_progress_at.pop(key, None)
+             _forced_release_count += 1
+             stale.append((job_id, age, allowance, fut, reason))
+ 
+@@ -1942,15 +2003,22 @@
+         worker_state["future"] = _cron_future
+     _inactivity_timeout = False
+     _watch_stop = threading.Event()
++    # #70: the claim's progress clock must be refreshed from the LIVE run, otherwise the sweep
++    # releases every healthy run that outlives the derived bound (nothing else stamps it).
++    _inflight_key_for_job = _inflight_key(job_id)
+ 
+     def _idle_seconds() -> float:
+         if not hasattr(agent, "get_activity_summary"):
+             return 0.0
+         try:
+             _act = agent.get_activity_summary()
+-            return float(_act.get("seconds_since_activity", 0.0) or 0.0)
++            _idle = float(_act.get("seconds_since_activity", 0.0) or 0.0)
+         except Exception:
+             return 0.0
++        # Recent agent activity is progress evidence: keep the claim out of the wedge sweep.
++        if _idle <= _POLL_INTERVAL * 2:
++            _note_inflight_progress(_inflight_key_for_job)
++        return _idle
+ 
+     def _watch_inactivity() -> None:
+         nonlocal _inactivity_timeout
+--- a/cron/executions.py	2026-09-24 22:17:58.000000000 +0200
++++ b/cron/executions.py	2026-12-04 11:24:42.084612241 +0100
+@@ -329,16 +329,32 @@
+     stale_after_resolved = False
+     with _transaction() as conn:
+         rows = conn.execute(
+-            """SELECT id, status, process_id, pid, process_started_at,
++            """SELECT id, job_id, status, process_id, pid, process_started_at,
+                       handoff_pending, handoff_started_at, claimed_at
+                FROM executions
+                WHERE status IN ('claimed','running')"""
+         ).fetchall()
+         for row in rows:
+-            if row["process_id"] == _PROCESS_ID:
+-                continue
+             reason = _OWNER_GONE_REASON
+-            if _owner_is_live(int(row["pid"]), row["process_started_at"]):
++            if row["process_id"] == _PROCESS_ID:
++                # In-process row: this scheduler normally owns it, so a healthy claim is left
++                # alone. But a wedged worker thread keeps its host process alive while making no
++                # progress (#70): sweep_stale_inflight releases the in-flight guard for it, so no
++                # live claim remains. Close the leaked row under the same derived bound the
++                # external-owner path uses, otherwise it reports 'running' forever and hides the
++                # failure from the ledger (and from every ledger poller). The wedged thread is
++                # NOT terminated here; if it ever wakes, its own terminal write is fenced out by
++                # the status change.
++                if not stale_after_resolved:
++                    stale_after = _live_owner_stale_after_seconds()
++                    stale_after_resolved = True
++                if stale_after is None or _claim_age_seconds(row["claimed_at"]) <= stale_after:
++                    continue
++                from cron.scheduler import has_live_inflight_claim
++                if has_live_inflight_claim(row["job_id"]):
++                    continue  # genuinely executing in this process
++                reason = _OWNER_WEDGED_REASON
++            elif _owner_is_live(int(row["pid"]), row["process_started_at"]):
+                 # A live owner is normally a legitimately running job. A worker permanently
+                 # deadlocked (e.g. futex_wait behind a route/proxy flip, #115692) also passes
+                 # this check, so a claim older than the derived bound is treated as wedged
